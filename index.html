@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Maces and Talons</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Maces and Talons</h1><span class="sub" id="modeLabel">hot-seat</span>
+    <button id="btnOnline" type="button" class="hbtn">Play online</button>
+  </header>
+  <main>
+    <section id="boardCol">
+      <div id="netBar" hidden></div>
+      <div id="discBanner" hidden role="alert"></div>
+      <div id="banner" hidden></div>
+      <div id="viewBar" hidden></div>
+      <div class="boardScroll">
+        <div class="boardWrap">
+          <div class="corner"></div>
+          <div id="colLabels" class="labels cols"></div>
+          <div id="rowLabels" class="labels rows"></div>
+          <div id="board">
+            <div id="shipLayer" class="layer"></div>
+            <div id="pieceLayer" class="layer"></div>
+            <div id="maceLayer" class="layer"></div>
+            <div id="ghostLayer" class="layer"></div>
+            <div id="topLayer" class="layer"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <aside id="panel">
+      <div id="status" aria-live="polite"></div>
+      <div id="controls">
+        <button id="btnDrop" type="button">Drop Mace <kbd>Space</kbd></button>
+        <button id="btnShip" type="button">Move ship</button>
+        <button id="btnRotate" type="button">Rotate <kbd>R</kbd></button>
+        <button id="btnReveal" type="button">Reveal Traitor</button>
+        <button id="btnResign" type="button">Resign</button>
+        <button id="btnNew" type="button">New game</button>
+      </div>
+      <div id="confirm" hidden></div>
+      <div id="nav">
+        <button id="btnBack" type="button" aria-label="Earlier position">&#9664;</button>
+        <button id="btnLive" type="button">Live</button>
+        <button id="btnFwd" type="button" aria-label="Later position">&#9654;</button>
+      </div>
+      <div id="sides"></div>
+      <h2>Move log</h2>
+      <ol id="log"></ol>
+    </aside>
+  </main>
+  <div id="lobby" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="lbTitle">
+    <div class="card">
+      <h2 id="lbTitle">Play online</h2>
+      <label class="field">Your name <input id="lbName" maxlength="20" autocomplete="nickname" placeholder="Player"></label>
+      <div id="lbHome">
+        <button id="lbHost" type="button" class="primary">Host game</button>
+        <div class="row">
+          <input id="lbCode" maxlength="14" placeholder="Game code" autocapitalize="characters" autocomplete="off" spellcheck="false" aria-label="Game code">
+          <button id="lbJoin" type="button">Join game</button>
+        </div>
+        <button id="lbResume" type="button" hidden>Resume my saved game</button>
+      </div>
+      <div id="lbHostView" hidden>
+        <div class="muted">Game code</div>
+        <div id="lbShowCode" class="bigcode">------</div>
+        <div class="row"><input id="lbLink" readonly aria-label="Share link"><button id="lbCopy" type="button">Copy</button></div>
+        <fieldset class="sidepick">
+          <legend>You play</legend>
+          <label><input type="radio" name="lbSide" value="vikings" checked> Vikings</label>
+          <label><input type="radio" name="lbSide" value="marauders"> Marauders</label>
+        </fieldset>
+        <div id="lbPeer" class="muted"></div>
+        <button id="lbStart" type="button" class="primary" disabled>Start game</button>
+      </div>
+      <div id="lbGuestView" hidden><div id="lbGuestStatus" class="muted"></div></div>
+      <p id="lbMsg" class="err" role="alert"></p>
+      <button id="lbClose" type="button">Cancel</button>
+    </div>
+  </div>
+  <noscript>This game needs JavaScript.</noscript>
+  <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js" integrity="sha384-x0YgkOr/3UOZP2CRDxGW9e0Q+2Qjyr3uJrm4xU32Y7ZCNAo7Cc7bjhrZMi/dwczu" crossorigin="anonymous"></script>
+  <script src="engine.js"></script>
+  <script src="net.js"></script>
+  <script src="ui.js"></script>
+</body>
+</html>
