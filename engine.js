@@ -16,7 +16,7 @@
  *     winReason: null | 'mace' | 'shipClock' | 'noMoves' | 'resign',
  *     pendingSecond: null | 'n_accomplice',   set between a reveal and the Accomplice move
  *     traitorUsed: boolean,
- *     options: { traitor: 'A7' | 'M7' },
+ *     options: { traitor: 'A7' | 'M7', maceCanCaptureOnKingship: boolean },
  *     terrain: [13][13] of 'L' | 'W',
  *     pieces: { id: { type, owner, pos:[c,r], mace:boolean, ship:null|shipId } },
  *         type  'hunter'|'chief'|'dragon'|'traitor'|'accomplice'
@@ -26,7 +26,7 @@
  *         { type:'longship'|'kingship', owner, cells:[[c,r]...], slots:[pieceId|null...] } },
  *     maces: [ { pos:[c,r], ship:null|shipId } ],   dropped Maces only
  *     clock: { vikings:{shipTurns, cooldown}, marauders:{shipTurns, cooldown} },
- *     history: [ { rev, turn, side, action, captured:[id], converted:[id], pickup, note } ]
+ *     history: [ { rev, turn, side, action, captured:[id], converted:[id], suicide:[id], pickup, note } ]
  *   }
  *
  * ACTIONS
@@ -70,7 +70,7 @@
   const MARAUDERS = 'marauders';
   const NEUTRAL = 'neutral';
   const SHIP_LIMIT = 3;       // the Chief dies when shipTurns reaches this
-  const SHIP_COOLDOWN = 2;    // owner turns without boarding after disembarking
+  const SHIP_COOLDOWN = 1;    // owner turns without boarding after disembarking (disembark on turn N: no boarding on N+1, boarding again on N+2)
   const CHIEF_ID = Object.freeze({ vikings: 'v_chief', marauders: 'm_chief' });
   const SETUP_ORDER = Object.freeze(['v_long', 'v_king', 'm_long', 'm_king']);
   const ORTHOGONAL = [[0, -1], [1, 0], [0, 1], [-1, 0]];
@@ -139,6 +139,7 @@
   /**
    * options.terrain            13 rows (strings or arrays); defaults to DEFAULT_MAP
    * options.traitor            'A7' (default) or 'M7'; the Accomplice takes the other
+   * options.maceCanCaptureOnKingship   default false: Hunters never enter kingships, so a Chief aboard one is safe from the Mace
      */
   function createGame(options = {}) {
     const terrain = parseTerrain(options.terrain || DEFAULT_MAP);
@@ -186,6 +187,7 @@
       traitorUsed: false,
       options: {
         traitor: traitorAt,
+        maceCanCaptureOnKingship: Boolean(options.maceCanCaptureOnKingship),  // false: a Chief aboard a kingship cannot be hit
       },
       terrain,
       pieces,
@@ -251,6 +253,9 @@
 
   // ----------------------------------------------------------------- movement
 
+  const kingshipCapture = (state, shipId) =>
+    state.ships[shipId].type === 'kingship' && Boolean(state.options.maceCanCaptureOnKingship);
+
   function hunterDestinations(state, occ, piece) {
     const out = [];
     for (const [dc, dr] of ORTHOGONAL) {
@@ -260,8 +265,10 @@
         const i = index(col, row);
         if (occ.piece[i]) {
           // A Mace carrier may end its slide ON the enemy Chief: that captures it.
+          // A Chief aboard a kingship is out of reach unless options.maceCanCaptureOnKingship is set.
           const other = state.pieces[occ.piece[i]];
-          if (piece.mace && other.type === 'chief' && other.owner === opponent(piece.owner)) {
+          if (piece.mace && other.type === 'chief' && other.owner === opponent(piece.owner) &&
+              (!occ.ship[i] || kingshipCapture(state, occ.ship[i]))) {
             out.push([col, row]);
           }
           break;
@@ -270,8 +277,8 @@
           if (!piece.mace) out.push([col, row]);
           break;
         }
-        if (occ.ship[i]) {                 // stepping stone, not a bridge
-          out.push([col, row]);
+        if (occ.ship[i]) {                 // longship: stepping stone, not a bridge; kingship: blocked like water
+          if (state.ships[occ.ship[i]].type === 'longship') out.push([col, row]);
           break;
         }
         if (state.terrain[row][col] === 'W') break;
@@ -309,8 +316,13 @@
       let crossedWater = false;
       for (; onBoard(col, row); col += dc, row += dr) {
         const i = index(col, row);
-        if (occ.piece[i]) break;
-        if (occ.ship[i] || state.terrain[row][col] === 'W') {
+        if (occ.piece[i]) break;                       // an occupied ship cell blocks like any piece
+        if (occ.ship[i]) {                             // an empty ship cell is an optional stop; flying on counts as crossing water
+          out.push([col, row]);
+          crossedWater = true;
+          continue;
+        }
+        if (state.terrain[row][col] === 'W') {
           crossedWater = true;
           continue;
         }
@@ -349,7 +361,8 @@
     if (!has(state.ships, shipId)) return false;
     const ship = state.ships[shipId];
     if (ship.cells.length === 0) return false;
-    const aboard = ship.slots.filter(Boolean).map((id) => state.pieces[id].owner);
+    // Crew only: Hunters on a longship, a Chief on a kingship. A Dragon never counts.
+    const aboard = ship.slots.filter((id) => id && state.pieces[id].type !== 'dragon').map((id) => state.pieces[id].owner);
     if (!aboard.includes(side)) return false;
     return ship.owner === side || !aboard.includes(ship.owner);
   }
@@ -584,37 +597,52 @@
     ship.cells = cells.map((c) => c.slice());
   }
 
-  // Sandwiches through the moved piece. All directions are judged before any change.
-  function resolveCaptures(state, ctx, moverId) {
-    const mover = state.pieces[moverId];
-    const occ = occupancy(state);
-    const kills = [];
-    const converts = [];
+  // End-of-turn sandwiches, scanned over the whole board (so ship moves and Accomplice moves are covered).
+  // Step 1: the mover's captures (enemy non-Chiefs between two of the mover's pieces; neutrals won by Hunter + Chief).
+  // Step 2: the mover's own non-Chiefs still between two enemy pieces are removed too ("suicide").
+  // Chiefs always count as jaws and are never removed by a sandwich. Neutral pieces are never victims or jaws, except
+  // that a neutral between the mover's Hunter and Chief is won. All judgements in a step are made before any change.
+  function resolveCaptures(state, ctx) {
+    const me = ctx.side;
+    const foe = opponent(me);
     const rank = (p) => (p.type === 'chief' ? 'chief' : isHunterLike(p) ? 'hunter' : 'dragon');
+    const lines = () => {
+      const occ = occupancy(state);
+      const out = [];
+      for (let r = 0; r < SIZE; r++) {
+        for (let c = 0; c < SIZE; c++) {
+          const mid = occ.piece[index(c, r)];
+          if (!mid) continue;
+          for (const [dc, dr] of [[1, 0], [0, 1]]) {
+            if (!onBoard(c - dc, r - dr) || !onBoard(c + dc, r + dr)) continue;
+            const a = occ.piece[index(c - dc, r - dr)];
+            const b = occ.piece[index(c + dc, r + dr)];
+            if (a && b) out.push([mid, a, b]);
+          }
+        }
+      }
+      return out;
+    };
 
-    for (const [dc, dr] of ORTHOGONAL) {
-      const [col, row] = mover.pos;
-      if (!onBoard(col + 2 * dc, row + 2 * dr)) continue;
-      const victimId = occ.piece[index(col + dc, row + dr)];
-      const jawId = occ.piece[index(col + 2 * dc, row + 2 * dr)];
-      if (!victimId || !jawId) continue;
-      const victim = state.pieces[victimId];
-      const jaw = state.pieces[jawId];
-      if (jaw.owner !== ctx.side) continue;
-
-      if (victim.owner === opponent(ctx.side)) {
-        if (victim.type !== 'chief') kills.push(victimId);
-      } else if (victim.owner === NEUTRAL) {
-        const pair = [rank(mover), rank(jaw)].sort().join('+');
-        if (pair === 'chief+hunter') converts.push(victimId);  // two Hunters: no effect
+    const kills = new Set();
+    const converts = new Set();
+    for (const [mid, a, b] of lines()) {
+      const v = state.pieces[mid]; const ja = state.pieces[a]; const jb = state.pieces[b];
+      if (ja.owner !== me || jb.owner !== me) continue;
+      if (v.owner === foe) { if (v.type !== 'chief') kills.add(mid); }
+      else if (v.owner === NEUTRAL) {
+        if ([rank(ja), rank(jb)].sort().join('+') === 'chief+hunter') converts.add(mid);  // two Hunters: no effect
       }
     }
-
-    for (const id of converts) {
-      state.pieces[id].owner = ctx.side;
-      ctx.converted.push(id);
-    }
+    for (const id of converts) { state.pieces[id].owner = me; ctx.converted.push(id); }
     for (const id of kills) removePiece(state, ctx, id);
+
+    const suicides = new Set();
+    for (const [mid, a, b] of lines()) {
+      const v = state.pieces[mid];
+      if (v.owner === me && v.type !== 'chief' && state.pieces[a].owner === foe && state.pieces[b].owner === foe) suicides.add(mid);
+    }
+    for (const id of suicides) { removePiece(state, ctx, id); ctx.suicides.push(id); ctx.notes.push(`${id} removed: moved between two enemies`); }
   }
 
   function finish(state, ctx, winner, reason) {
@@ -684,10 +712,9 @@
     const act = checked.action;
     const next = cloneState(state);
     const ctx = {
-      side: state.turn, captured: [], converted: [], pickup: null,
+      side: state.turn, captured: [], converted: [], suicides: [], pickup: null,
       disembarked: false, notes: [],
     };
-    let arrivedId = null;  // the piece whose arrival can capture or hit
 
     switch (act.kind) {
       case 'place':
@@ -703,7 +730,6 @@
         }
         arrive(next, ctx, act.pieceId, act.to);
         ctx.disembarked = piece.type === 'chief' && wasAboard && piece.ship === null;
-        arrivedId = act.pieceId;
         break;
       }
       case 'ship':
@@ -718,13 +744,12 @@
         ctx.noPickup = true;  // a dropped Mace stays on the square
         arrive(next, ctx, 'n_traitor', to);
         next.traitorUsed = true;
-        arrivedId = 'n_traitor';
         ctx.notes.push('Traitor revealed');
         break;
       }
     }
 
-    if (arrivedId) resolveCaptures(next, ctx, arrivedId);
+    if (next.phase === 'play' && !ctx.chiefCaptured) resolveCaptures(next, ctx);  // after the Mace win, before the clock
 
     if (next.phase === 'setup') {
       const upcoming = nextSetupShip(next);
@@ -750,6 +775,7 @@
         action: act,
         captured: ctx.captured,
         converted: ctx.converted,
+        suicide: ctx.suicides,
         pickup: ctx.pickup,
         note: ctx.notes.join('; '),
       });

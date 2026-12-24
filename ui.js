@@ -55,12 +55,30 @@
   let session = null;          // Net host or guest while a lobby or an online game is open
   let isHost = false;
   let netStatus = null;
+  let ai = null;               // vs computer: { side, level, timeMs, seed }; null in hot-seat
+  let aiRun = null;            // the running search { cancel() }
+  let aiTimer = null;          // the short pause before the computer's move is shown
+  let aiToken = 0;             // bumped to drop any search result still on its way
+  let aiThinking = false;
+  let flipToggle = false;      // the player's own 'Flip board' choice (remembered)
+  let flipped = false;         // current view: true = rotated 180 degrees (row 13 on top, M..A left to right)
+  let lastClick = null;        // real square of the last click (for tests)
   let stash = null;            // the hot-seat game, kept while an online game runs
 
-  function newGame() {
+  function newGame() { startNewGame({ opponent: 'hotseat' }); }
+
+  // cfg: { opponent: 'hotseat' | 'computer', level, side: 'vikings' | 'marauders' | 'random', timeMs }
+  function startNewGame(cfg) {
+    cancelAI();
     game = E.createGame();
     sel = null; viewRev = null; confirmAsk = null; message = ''; logs = []; viewCache = new Map();
+    ai = null;
+    if (cfg.opponent === 'computer') {
+      const mine = cfg.side === 'random' ? (Math.random() < 0.5 ? 'vikings' : 'marauders') : cfg.side;
+      ai = { side: E.opponent(mine), level: cfg.level, timeMs: cfg.timeMs, seed: (Math.random() * 2147483646 | 0) + 1 };
+    }
     render();
+    maybeAI();
   }
 
   function shown() {
@@ -76,20 +94,28 @@
 
   // Online: only the player whose turn it is may act, and only while connected with nothing pending.
   function canAct() {
-    if (mode === 'local') return true;
+    if (mode === 'local') return !(ai && game.turn === ai.side && game.phase !== 'over');
     return !!(session && session.connected && !session.pending && game.phase !== 'over' && game.turn === session.mySide);
   }
-  const mySideNow = () => (mode === 'online' && session ? session.mySide : null);
+  const mySideNow = () => (mode === 'online' && session ? session.mySide : ai ? E.opponent(ai.side) : null);
   const oppName = () => (session && session.peerName) || 'the opponent';
 
   function act(action) {
     if (mode === 'online') return actOnline(action);
+    if (action.kind === 'resign' && ai) cancelAI();
+    const ok = commitLocal(action, action.kind === 'resign' && ai ? E.opponent(ai.side) : game.turn, false);
+    if (ok) maybeAI();
+    return ok;
+  }
+
+  function commitLocal(action, side, fromAI) {
     const pre = game;
-    const res = E.applyMove(pre, action, { side: pre.turn });
+    const res = E.applyMove(pre, action, { side });
     if (res.error) { message = res.error; render(); return false; }
     logs.push(makeLog(pre, res.state, action));
     game = res.state;
-    viewRev = null; sel = null; message = ''; confirmAsk = null;
+    if (!fromAI) viewRev = null;
+    sel = null; message = ''; confirmAsk = null;
     render();
     return true;
   }
@@ -103,7 +129,8 @@
     const where = (id) => sqName(pre.pieces[id].pos);
     const enemyChief = E.CHIEF_ID[E.opponent(h.side)];
     const chiefHit = post.winReason === 'mace' && h.captured.includes(enemyChief);
-    const caps = h.captured.filter((id) => id !== E.CHIEF_ID[h.side] && id !== enemyChief);
+    const own = h.suicide || [];
+    const caps = h.captured.filter((id) => id !== E.CHIEF_ID[h.side] && id !== enemyChief && !own.includes(id));
     let text; let hl = [];
     switch (action.kind) {
       case 'place':
@@ -126,12 +153,13 @@
     }
     const extra = caps.length - (action.kind === 'reveal' ? 1 : 0);
     if (extra > 0) text += `, captures ${extra}`;
+    if (own.length) text += `, suicide: loses ${own.length === 1 ? 'the ' + TYPE[pre.pieces[own[0]].type] : own.length + ' pieces'} (moved between two enemies)`;
     for (const id of h.converted) text += `, wins the ${TYPE[post.pieces[id].type]}`;
     if (chiefHit) text += ', captures the Chief with the Mace';
     if (h.pickup) text += ', takes the Mace';
     if (pre.pendingSecond && action.kind === 'move') text += ' (second move)';
     if (post.phase === 'over' && action.kind !== 'resign') text += ` — ${SIDE[post.winner]} win`;
-    return { rev: h.rev, turn: h.turn, side: h.side, text, hl, captured: caps.length + (chiefHit ? 1 : 0) };
+    return { rev: h.rev, turn: h.turn, side: h.side, text, hl, captured: caps.length + (chiefHit ? 1 : 0), suicide: own.length };
   }
 
   function startShipMove(id, hover) {
@@ -305,7 +333,7 @@
     for (let r = 0; r < N; r++) {
       for (let c = 0; c < N; c++) {
         const s = el('div', 'sq');
-        s.addEventListener('click', () => onSquare(c, r));
+        s.addEventListener('click', () => { lastClick = [c, r]; onSquare(c, r); });
         s.addEventListener('mousemove', () => onHover(c, r));
         board.insertBefore(s, $('shipLayer'));
         squares.push(s);
@@ -317,16 +345,32 @@
     board.addEventListener('mouseleave', () => {
       if (lastPointer !== 'touch' && isGhost() && sel.hover) { sel.hover = null; updateGhost(); }
     });
-    const cols = $('colLabels'); const rows = $('rowLabels');
-    for (let i = 0; i < N; i++) {
-      cols.appendChild(el('span', '', String.fromCharCode(65 + i)));
-      rows.appendChild(el('span', '', String(i + 1)));
-    }
+    drawLabels();
   }
 
-  const at = (c, r) => `left:calc(${c} * var(--sq));top:calc(${r} * var(--sq));`;
+  // The ONE real -> screen mapping. Everything that draws a position goes through it;
+  // engine state, actions, history and the log always keep real coordinates.
+  const toView = (c, r) => (flipped ? [N - 1 - c, N - 1 - r] : [c, r]);
+  const fromView = (vc, vr) => (flipped ? [N - 1 - vc, N - 1 - vr] : [vc, vr]);
+  const computeFlip = () => (Boolean(mode === 'online' && session && session.mySide === 'marauders') || (mode === 'local' && !!ai && ai.side === 'vikings')) !== flipToggle;
+  const at = (c, r) => { const [x, y] = toView(c, r); return `left:calc(${x} * var(--sq));top:calc(${y} * var(--sq));`; };
+
+  function drawLabels() {
+    const cols = $('colLabels'); const rows = $('rowLabels');
+    cols.textContent = ''; rows.textContent = '';
+    for (let i = 0; i < N; i++) {
+      const [c, r] = fromView(i, i);
+      cols.appendChild(el('span', '', String.fromCharCode(65 + c)));
+      rows.appendChild(el('span', '', String(r + 1)));
+    }
+  }
+  function setFlipped(f) {
+    if (f === flipped && $('colLabels').firstChild) return;
+    flipped = f; drawLabels();
+  }
 
   function drawBoard(st, ctx) {
+    setFlipped(computeFlip());
     const lastKeys = new Set();
     const entry = logs[st.rev - 1];
     if (entry) entry.hl.forEach((p) => lastKeys.add(key(p[0], p[1])));
@@ -345,6 +389,7 @@
       if (selCells.has(k)) s.classList.add('sel');
       if (ctx.front && key(...ctx.front) === k) s.classList.add('front');
       if (ctx.targets.has(k)) s.classList.add('target');
+      { const [vc, vr] = toView(c, r); s.style.order = vr * N + vc; }
       s.textContent = '';
       const dot = ctx.dots.get(k);
       if (dot) s.appendChild(el('div', 'dot ' + dot));
@@ -381,6 +426,7 @@
 
   // Art shared by the board and the ship ghost.
   function shipNodes(layer, ship, cells, cls) {
+    cells = cells.map((p) => toView(p[0], p[1]));
     const cs = cells.map((p) => p[0]); const rs = cells.map((p) => p[1]);
     const x = Math.min(...cs); const y = Math.min(...rs);
     const w = Math.max(...cs) - x + 1; const h = Math.max(...rs) - y + 1;
@@ -444,10 +490,12 @@
       else if (!session || !session.connected) hint = '';
       else if (st.turn !== session.mySide) hint = `Waiting for ${oppName()}…`;
     }
+    if (mode === 'local' && ai && live && st.phase !== 'over' && st.turn === ai.side) hint = aiThinking ? 'The computer is thinking…' : 'The computer is about to move…';
     if (!live) hint = '';
     const err = message && !st.pendingSecond ? `<span class="err">${message}</span>` : '';
     const you = mode === 'online' && session && session.mySide ? `<span class="hint">You play the ${SIDE[session.mySide]}.</span>` : '';
-    return `${head}${you}<span class="hint">${hint}</span>${err}`;
+    const vsAi = mode === 'local' && ai ? `<span class="hint">You play the ${SIDE[E.opponent(ai.side)]} against the computer (${ai.level}).</span>` : '';
+    return `${head}${you}${vsAi}<span class="hint">${hint}</span>${err}`;
   }
 
   function renderSides(st) {
@@ -457,7 +505,7 @@
       const chiefAboard = st.pieces[E.CHIEF_ID[side]] && st.pieces[E.CHIEF_ID[side]].ship;
       let pips = '';
       for (let i = 0; i < E.SHIP_LIMIT; i++) pips += `<span class="pip${i < clock.shipTurns ? ' on' : ''}"></span>`;
-      const lost = Object.values(logs.slice(0, st.rev)).filter((l) => l.side !== side).reduce((n, l) => n + l.captured, 0);
+      const lost = Object.values(logs.slice(0, st.rev)).reduce((n, l) => n + (l.side !== side ? l.captured : l.suicide || 0), 0);
       const won = logs.slice(0, st.rev).filter((l) => l.side === side).reduce((n, l) => n + l.captured, 0);
       const cd = clock.cooldown > 0 ? `<span class="cdtag">Boarding cooldown ${clock.cooldown}</span>` : '';
       const row = el('div', 'side ' + side,
@@ -548,6 +596,7 @@
     $('btnNew').textContent = mode === 'online' ? 'Leave online' : 'New game';
     $('modeLabel').textContent = mode === 'online' ? 'online' : 'hot-seat';
     renderNet();
+    renderAI();
 
     const conf = $('confirm');
     if (confirmAsk && live) {
@@ -601,6 +650,9 @@
       if (id) { startShipMove(id, null); render(); }
     });
     $('btnRotate').addEventListener('click', rotateGhost);
+    $('btnFlip').addEventListener('click', () => {
+      flipToggle = !flipToggle; lsSetFlip(); render();
+    });
     $('btnReveal').addEventListener('click', () => {
       if (sel && sel.type === 'reveal') sel = null; else sel = { type: 'reveal' };
       message = ''; render();
@@ -608,7 +660,7 @@
     $('btnResign').addEventListener('click', () => { confirmAsk = 'resign'; render(); });
     $('btnNew').addEventListener('click', () => {
       if (mode === 'online') { if (game.phase === 'over') leaveOnline(); else { confirmAsk = 'leave'; render(); } return; }
-      if (game.rev > 0 && game.phase !== 'over') { confirmAsk = 'new'; render(); } else newGame();
+      showNewGame();
     });
     $('btnBack').addEventListener('click', () => setView(currentRev() - 1));
     $('btnFwd').addEventListener('click', () => setView(currentRev() + 1));
@@ -633,6 +685,7 @@
   const $q = (s) => document.querySelector(s);
   const store = (() => { try { const s = window.localStorage; s.getItem('mat.name'); return s; } catch (e) { return null; } })();
   const lsGet = (k) => { try { return store ? store.getItem(k) : null; } catch (e) { return null; } };
+  const lsSetFlip = () => lsSet('mat.flip', flipToggle ? '1' : '0');
   const lsSet = (k, v) => { try { if (store) store.setItem(k, v); } catch (e) { /* private mode */ } };
 
   function flash(text) {
@@ -654,7 +707,8 @@
 
   function enterOnline() {
     if (mode === 'online') return;
-    stash = { game, logs, viewRev, sel, viewCache };
+    stash = { game, logs, viewRev, sel, viewCache, ai };
+    cancelAI(); ai = null;
     mode = 'online';
     viewCache = new Map();
   }
@@ -695,12 +749,13 @@
     session = null; netStatus = null; isHost = false;
     if (mode === 'online' && stash) {
       mode = 'local';
-      ({ game, logs, viewRev, sel, viewCache } = stash);
+      ({ game, logs, viewRev, sel, viewCache, ai } = stash);
       stash = null; confirmAsk = null; message = '';
     }
     mode = 'local';
     hideLobby();
     render();
+    maybeAI();
   }
 
   function renderNet() {
@@ -858,7 +913,124 @@
       const last = lsGet('mat.lastCode'); if (last) $('lbCode').value = last;
     }
   }
+  flipToggle = lsGet('mat.flip') === '1';
   wireOnline();
-  window.__mat = { get game() { return game; }, get logs() { return logs; }, get sel() { return sel; }, get mode() { return mode; }, get session() { return session; } };  // for test scripts
+
+  // ================================================================= computer opponent
+  let aiWorkerBroken = false;      // Workers cannot start (for example the page is open from file://)
+
+  // Runs one search. Prefers a Web Worker; falls back to time-sliced search on the main thread.
+  function startAISearch(state, side, opts, cb) {
+    let cancelled = false; let worker = null; let search = null; let timer = null;
+    const cleanup = () => {
+      if (worker) { worker.terminate(); worker = null; }
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+    const done = (r) => { if (cancelled) return; cancelled = true; cleanup(); cb(r); };
+    const fallback = () => {
+      if (cancelled) return;
+      try { search = MatAI.createSearch(state, side, opts); } catch (e) { done({ error: e.message }); return; }
+      const slice = () => {
+        timer = null;
+        if (cancelled) return;
+        let r;
+        try { r = search.step(8); } catch (e) { done({ error: e.message }); return; }
+        if (r.done) done({ action: r.action, info: r.info }); else timer = setTimeout(slice, 0);
+      };
+      timer = setTimeout(slice, 0);
+    };
+    if (!aiWorkerBroken && typeof Worker === 'function') {
+      try {
+        worker = new Worker('ai.worker.js');
+        worker.onmessage = (e) => { const m = e.data || {}; done(m.error ? { error: m.error } : { action: m.action, info: m.info }); };
+        worker.onerror = () => { aiWorkerBroken = true; if (worker) { worker.terminate(); worker = null; } fallback(); };
+        worker.postMessage({ state: { ...state, history: [] }, side, opts });
+      } catch (e) { aiWorkerBroken = true; worker = null; fallback(); }
+    } else fallback();
+    return { cancel() { cancelled = true; cleanup(); if (search) search.cancel(); } };
+  }
+
+  function cancelAI() {
+    aiToken += 1;
+    if (aiRun) { aiRun.cancel(); aiRun = null; }
+    if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+    aiThinking = false;
+  }
+
+  function maybeAI() {
+    if (!ai || mode !== 'local' || game.phase === 'over' || game.turn !== ai.side || aiRun || aiTimer) return;
+    const token = ++aiToken; const rev = game.rev; const started = Date.now();
+    aiThinking = true;
+    render();
+    const opts = { level: ai.level, timeMs: ai.timeMs, seed: ai.seed + rev * 31 };
+    aiRun = startAISearch(game, ai.side, opts, (r) => {
+      if (token !== aiToken) return;
+      aiRun = null;
+      if (r.error || !r.action) { aiThinking = false; flash('The computer failed to move: ' + (r.error || 'no move')); render(); return; }
+      // Show the move a moment after the player's own, so it is easy to follow.
+      aiTimer = setTimeout(() => {
+        aiTimer = null;
+        if (token !== aiToken || game.rev !== rev || !ai) return;
+        aiThinking = false;
+        if (r.action.kind === 'reveal') flash('The computer reveals the Traitor!');
+        if (commitLocal(r.action, ai.side, true)) maybeAI();
+      }, Math.max(0, 300 - (Date.now() - started)));
+    });
+  }
+
+  function renderAI() {
+    const bar = $('aiBar');
+    const show = mode === 'local' && !!ai && aiThinking && game.phase !== 'over';
+    bar.hidden = !show;
+    if (show) $('aiText').textContent = `Computer (${ai.level}) is thinking…`;
+  }
+
+  // ------------------------------------------------------------------ new game dialog
+  const NG_KEY = 'mat.newgame';
+  function ngLoad() {
+    let s = {};
+    try { s = JSON.parse(lsGet(NG_KEY) || '{}'); } catch (e) { s = {}; }
+    $('ngOpp').value = ['hotseat', 'computer', 'online'].includes(s.opponent) ? s.opponent : (ai ? 'computer' : 'hotseat');
+    $('ngLevel').value = ['easy', 'medium', 'hard'].includes(s.level) ? s.level : 'medium';
+    $('ngSide').value = ['vikings', 'marauders', 'random'].includes(s.side) ? s.side : 'vikings';
+    const t = Number(s.timeMs); $('ngTime').value = t >= 500 && t <= 5000 ? t / 1000 : 1.5;
+  }
+  function ngRead() {
+    return { opponent: $('ngOpp').value, level: $('ngLevel').value, side: $('ngSide').value, timeMs: Math.round(Number($('ngTime').value) * 1000) };
+  }
+  function ngSync() {
+    const c = ngRead();
+    $('ngAi').hidden = c.opponent !== 'computer';
+    $('ngTimeVal').textContent = (c.timeMs / 1000).toFixed(1) + ' s';
+    $('ngStart').textContent = c.opponent === 'online' ? 'Go to online lobby' : 'Start game';
+    const inProgress = game.rev > 0 && game.phase !== 'over';
+    $('ngWarn').textContent = inProgress ? 'The current game will be lost.' : '';
+  }
+  function showNewGame() {
+    cancelAI();
+    ngLoad(); ngSync();
+    $('newGame').hidden = false;
+    render();
+  }
+  function hideNewGame(resume) {
+    $('newGame').hidden = true;
+    if (resume) maybeAI();
+    render();
+  }
+  function wireNewGame() {
+    ['ngOpp', 'ngLevel', 'ngSide', 'ngTime'].forEach((id) => $(id).addEventListener('input', ngSync));
+    $('ngCancel').addEventListener('click', () => hideNewGame(true));
+    $('ngStart').addEventListener('click', () => {
+      const c = ngRead();
+      lsSet(NG_KEY, JSON.stringify(c));
+      hideNewGame(false);
+      if (c.opponent === 'online') { maybeAI(); showLobby(); return; }
+      startNewGame(c);
+    });
+    window.addEventListener('pagehide', cancelAI);
+    window.addEventListener('beforeunload', cancelAI);
+  }
+  wireNewGame();
+  window.__mat = { act: (a) => act(a), get game() { return game; }, get logs() { return logs; }, get sel() { return sel; }, get mode() { return mode; }, get ai() { return ai; }, get aiThinking() { return aiThinking; }, get aiWorkerBroken() { return aiWorkerBroken; }, get flipped() { return flipped; }, get lastClick() { return lastClick; }, toView, fromView, get session() { return session; } };  // for test scripts
   newGame();
 })();
